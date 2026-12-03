@@ -213,9 +213,26 @@ static int rtw89_pci_validate_rx_tag(struct rtw89_dev *rtwdev,
 	else
 		target_rx_tag = rx_ring->target_rx_tag;
 
+	if (unlikely(rx_ring->tag_resync)) {
+		/* A failed validation makes the expected tag unusable: the
+		 * callers drop the remaining RXBDs, which advances the firmware
+		 * tag past tags the driver never saw.  Re-base on the first
+		 * RXBD published after the ring drains and log it, rate limited
+		 * because a stale slot can be adopted more than once per lap.
+		 */
+		rx_ring->tag_resync = false;
+		dev_info_ratelimited(rtwdev->dev,
+				     "resync RX tag 0x%x (expected 0x%x)\n",
+				     rx_info->tag, target_rx_tag);
+		return 0;
+	}
+
 	if (rx_info->tag != target_rx_tag) {
-		rtw89_debug(rtwdev, RTW89_DBG_UNEXP, "mismatch RX tag 0x%x 0x%x\n",
-			    rx_info->tag, target_rx_tag);
+		rtw89_debug(rtwdev, RTW89_DBG_UNEXP,
+			    "mismatch RX tag 0x%x 0x%x (wp=%d rp=%d len=%d)\n",
+			    rx_info->tag, target_rx_tag,
+			    rx_ring->bd_ring.wp, rx_ring->bd_ring.rp,
+			    rx_ring->bd_ring.len);
 		return -EAGAIN;
 	}
 
@@ -239,6 +256,18 @@ int rtw89_pci_sync_skb_for_device_and_validate_rx_info(struct rtw89_dev *rtwdev,
 		if (ret != -EAGAIN)
 			break;
 	} while (rx_tag_retry--);
+
+	if (ret) {
+		/* The RXBD was never refreshed, so its tag still belongs to
+		 * the previous lap of the ring.  Adopting it would leave the
+		 * expected tag behind the firmware counter by the number of
+		 * skipped RXBDs, which no later descriptor can match.  Keep
+		 * the old expectation and let the next published RXBD
+		 * re-base it instead.
+		 */
+		rx_ring->tag_resync = true;
+		return ret;
+	}
 
 	/* update target rx_tag for next RX */
 	rx_ring->target_rx_tag = rx_info->tag + 1;
@@ -1843,6 +1872,7 @@ static void rtw89_pci_reset_trx_rings(struct rtw89_dev *rtwdev)
 		rx_ring->deliver_skb = NULL;
 		rx_ring->deliver_desc.ready = false;
 		rx_ring->target_rx_tag = 0;
+		rx_ring->tag_resync = false;
 
 		if (info->group_bd_addr) {
 			if (addr_desa_l)
@@ -3722,6 +3752,7 @@ static int rtw89_pci_alloc_rx_ring(struct rtw89_dev *rtwdev,
 	rx_ring->deliver_skb = NULL;
 	rx_ring->deliver_desc.ready = false;
 	rx_ring->target_rx_tag = 0;
+	rx_ring->tag_resync = false;
 
 	for (i = 0; i < len; i++) {
 		skb = dev_alloc_skb(buf_sz);
