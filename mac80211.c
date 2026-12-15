@@ -1515,6 +1515,8 @@ int rtw89_ops_switch_vif_chanctx(struct ieee80211_hw *hw,
 						     replace);
 		if (ret)
 			return ret;
+
+		rtw89_chip_rfk_channel(rtwdev, rtwvif_link);
 	}
 
 	return 0;
